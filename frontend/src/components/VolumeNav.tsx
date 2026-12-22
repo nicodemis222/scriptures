@@ -42,6 +42,19 @@ export function VolumeNav({ activeTab, onTabChange, tabOrder, onReorder }: Volum
   const hoverIndexRef = useRef(hoverIndex);
   useEffect(() => { hoverIndexRef.current = hoverIndex; }, [hoverIndex]);
 
+  // Active document-level drag listeners, so they can be removed on unmount.
+  const dragListenersRef = useRef<{ move: (ev: PointerEvent) => void; up: () => void } | null>(null);
+  useEffect(() => {
+    return () => {
+      const l = dragListenersRef.current;
+      if (l) {
+        document.removeEventListener('pointermove', l.move);
+        document.removeEventListener('pointerup', l.up);
+        dragListenersRef.current = null;
+      }
+    };
+  }, []);
+
   // Fix: use ref in the cleanup to get latest hoverIndex
   const handlePointerDownFixed = useCallback((e: React.PointerEvent, index: number) => {
     dragStartX.current = e.clientX;
@@ -72,6 +85,7 @@ export function VolumeNav({ activeTab, onTabChange, tabOrder, onReorder }: Volum
     const onUp = () => {
       document.removeEventListener('pointermove', onMove);
       document.removeEventListener('pointerup', onUp);
+      dragListenersRef.current = null;
 
       const dropTarget = hoverIndexRef.current;
       if (isDragging.current && dropTarget !== null && dropTarget !== index) {
@@ -89,6 +103,7 @@ export function VolumeNav({ activeTab, onTabChange, tabOrder, onReorder }: Volum
 
     document.addEventListener('pointermove', onMove);
     document.addEventListener('pointerup', onUp);
+    dragListenersRef.current = { move: onMove, up: onUp };
   }, [tabOrder, onReorder]);
 
   return (

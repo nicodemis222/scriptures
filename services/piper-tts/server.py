@@ -13,6 +13,7 @@ import json
 import os
 import re
 import socketserver
+import threading
 import time
 import wave
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -27,8 +28,10 @@ MAX_BODY_BYTES = 64 * 1024      # reject request bodies larger than 64 KB
 MAX_TEXT_CHARS = 5000           # cap synthesis input length
 VOICE_RE = re.compile(r"^[A-Za-z0-9_\-]+$")  # safe voice-id charset
 ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+SOCKET_TIMEOUT = 30             # seconds; bounds threads held by stalled clients
 
 _voices = {}  # cache: name -> PiperVoice
+_voices_lock = threading.Lock()
 _default_voice_name = None
 
 
@@ -56,13 +59,20 @@ def load_voice(model_name):
     if not model_path or not os.path.exists(model_path):
         return None
 
-    print(f"[load] Loading model: {model_name}")
-    start = time.time()
-    voice = PiperVoice.load(model_path)
-    elapsed = (time.time() - start) * 1000
-    _voices[model_name] = voice
-    print(f"[load] {model_name} loaded in {elapsed:.0f}ms")
-    return voice
+    with _voices_lock:
+        if model_name in _voices:
+            return _voices[model_name]
+        try:
+            print(f"[load] Loading model: {model_name}")
+            start = time.time()
+            voice = PiperVoice.load(model_path)
+        except Exception as e:
+            print(f"[error] Failed to load model {model_name}: {e}")
+            return None
+        elapsed = (time.time() - start) * 1000
+        _voices[model_name] = voice
+        print(f"[load] {model_name} loaded in {elapsed:.0f}ms")
+        return voice
 
 
 def get_voice(requested_name=None):
@@ -96,6 +106,11 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def setup(self):
+        super().setup()
+        # Bound the time a stalled client can pin this handler thread.
+        self.connection.settimeout(SOCKET_TIMEOUT)
+
     def _host_ok(self):
         """Reject requests whose Host header isn't loopback (blocks DNS-rebinding
         attacks from a browser pointing a hostname at 127.0.0.1)."""
@@ -123,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
             if os.path.isdir(MODEL_DIR):
                 for f in sorted(os.listdir(MODEL_DIR)):
                     if f.endswith(".onnx"):
-                        name = f.replace(".onnx", "")
+                        name = f[:-len(".onnx")]
                         parts = name.split("-")
                         lang = parts[0] if parts else "en"
                         voices.append({
@@ -157,8 +172,11 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             body = json.loads(self.rfile.read(length))
-        except (ValueError, json.JSONDecodeError):
+        except ValueError:
             self.send_error(400, "Invalid JSON")
+            return
+        if not isinstance(body, dict):
+            self.send_error(400, "JSON body must be an object")
             return
 
         text = body.get("text", "")
@@ -181,8 +199,13 @@ class Handler(BaseHTTPRequestHandler):
 
         start = time.time()
         buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf:
-            voice.synthesize_wav(text, wf)
+        try:
+            with wave.open(buf, "wb") as wf:
+                voice.synthesize_wav(text, wf)
+        except Exception as e:
+            print(f"[error] Synthesis failed: {e}")
+            self.send_error(500, "Synthesis failed")
+            return
         wav_data = buf.getvalue()
         elapsed = (time.time() - start) * 1000
 
@@ -224,7 +247,8 @@ def main():
         server.serve_forever()
     except KeyboardInterrupt:
         print("\n[server] Shutting down")
-        server.shutdown()
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

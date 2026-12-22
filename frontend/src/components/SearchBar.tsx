@@ -3,7 +3,7 @@ import { searchScriptures, searchHymns, resolveReference } from '../hooks/useScr
 import type { SubTab } from '../data/constants';
 import type { VerseResult, HymnSummary } from '../types/scriptures';
 import { SearchIcon } from './Icons';
-import { showToast } from './Toast';
+import { showToast } from './toastService';
 
 interface SearchBarProps {
   activeTab: SubTab;
@@ -21,6 +21,8 @@ export function SearchBar({ activeTab, onVerseSelect, onHymnSelect, onSearchResu
   const [loading, setLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  // Monotonic token so a slow earlier search can't overwrite a later one.
+  const searchSeqRef = useRef(0);
 
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
@@ -41,6 +43,7 @@ export function SearchBar({ activeTab, onVerseSelect, onHymnSelect, onSearchResu
     const q = query.trim();
     if (!q) return;
 
+    const seq = ++searchSeqRef.current;
     setLoading(true);
     setResults([]);
     setHymnResults([]);
@@ -48,12 +51,14 @@ export function SearchBar({ activeTab, onVerseSelect, onHymnSelect, onSearchResu
     try {
       if (activeTab === 'HYMNS') {
         const hymns = await searchHymns(q);
+        if (seq !== searchSeqRef.current) return;
         setHymnResults(hymns);
         setShowDropdown(hymns.length > 0);
       } else {
         // Go-to-reference: if the query looks like "Alma 32" / "John 3:16",
         // jump straight to that chapter instead of a keyword search.
         const ref = await resolveReference(q);
+        if (seq !== searchSeqRef.current) return;
         if (ref.found && ref.book_title && ref.chapter) {
           onNavigateReference(ref.book_title, ref.chapter, ref.verse ?? null);
           setShowDropdown(false);
@@ -62,17 +67,19 @@ export function SearchBar({ activeTab, onVerseSelect, onHymnSelect, onSearchResu
         }
         // Always search ALL scriptures globally — no volume filter
         const allVerses = await searchScriptures(q, undefined, 100);
+        if (seq !== searchSeqRef.current) return;
         setResults(allVerses);
         setShowDropdown(allVerses.length > 0);
         onSearchResults(allVerses);
       }
     } catch (err) {
+      if (seq !== searchSeqRef.current) return;
       console.error('Search failed:', err);
       showToast('Search failed', 'error');
       setResults([]);
       setHymnResults([]);
     } finally {
-      setLoading(false);
+      if (seq === searchSeqRef.current) setLoading(false);
     }
   };
 

@@ -44,6 +44,28 @@ export function FirstRunSetup({ onComplete }: FirstRunSetupProps) {
     return () => { mountedRef.current = false; };
   }, []);
 
+  const verifyAndFinish = async () => {
+    // Poll a few times to make sure Ollama actually has the model registered
+    for (let i = 0; i < 10; i++) {
+      await new Promise((r) => setTimeout(r, 1500));
+      if (!mountedRef.current) return;
+      try {
+        const status = await checkOllamaStatus();
+        const hasModel = (status.models || []).some(m => m.name.startsWith('mistral'));
+        if (hasModel) {
+          if (!mountedRef.current) return;
+          setEngine(e => ({ ...e, running: true, hasModel: true }));
+          setStage('done');
+          setStatusMsg('Everything is ready!');
+          return;
+        }
+      } catch { /* retry */ }
+    }
+    if (!mountedRef.current) return;
+    setError('Model finished downloading but could not be verified. Try again or skip for now.');
+    setStage('error');
+  };
+
   // Listen for model pull progress.
   // Guarded against unmount race: if the user clicks Skip / Continue in
   // Background while the pull is still streaming, all setState/verifyAndFinish
@@ -95,28 +117,6 @@ export function FirstRunSetup({ onComplete }: FirstRunSetupProps) {
       }
     })();
   }, []);
-
-  const verifyAndFinish = async () => {
-    // Poll a few times to make sure Ollama actually has the model registered
-    for (let i = 0; i < 10; i++) {
-      await new Promise((r) => setTimeout(r, 1500));
-      if (!mountedRef.current) return;
-      try {
-        const status = await checkOllamaStatus();
-        const hasModel = (status.models || []).some(m => m.name.startsWith('mistral'));
-        if (hasModel) {
-          if (!mountedRef.current) return;
-          setEngine(e => ({ ...e, running: true, hasModel: true }));
-          setStage('done');
-          setStatusMsg('Everything is ready!');
-          return;
-        }
-      } catch { /* retry */ }
-    }
-    if (!mountedRef.current) return;
-    setError('Model finished downloading but could not be verified. Try again or skip for now.');
-    setStage('error');
-  };
 
   const runSetup = async () => {
     setError(null);

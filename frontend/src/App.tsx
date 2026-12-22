@@ -35,7 +35,18 @@ function App() {
   const [tabOrder, setTabOrder] = useState<SubTab[]>(() => {
     const saved = localStorage.getItem('tabOrder');
     if (saved) {
-      try { return JSON.parse(saved); } catch { /* fall through */ }
+      try {
+        const parsed: unknown = JSON.parse(saved);
+        // Only honor a saved order that covers exactly the known tabs —
+        // anything else (corrupt JSON, stale tab names) falls back.
+        if (
+          Array.isArray(parsed) &&
+          parsed.length === DEFAULT_TAB_ORDER.length &&
+          parsed.every((t) => DEFAULT_TAB_ORDER.includes(t as SubTab))
+        ) {
+          return parsed as SubTab[];
+        }
+      } catch { /* fall through */ }
     }
     return DEFAULT_TAB_ORDER;
   });
@@ -206,6 +217,10 @@ function App() {
 
   /* -- Handlers -- */
 
+  // Monotonic token so an out-of-order chapter/hymn load can't overwrite a
+  // newer navigation (e.g. fast chapter clicking with a slow backend).
+  const navSeqRef = useRef(0);
+
   const handleTabChange = (tab: SubTab) => {
     setActiveTab(tab);
   };
@@ -216,6 +231,7 @@ function App() {
   }, []);
 
   const handleBookSelect = useCallback(async (book: BookInfo) => {
+    const navSeq = ++navSeqRef.current;
     setSelectedBook(book);
     setSelectedChapter(null);
     setVerses([]);
@@ -232,14 +248,15 @@ function App() {
       setLoading(true);
       try {
         const chapterVerses = await getChapter(queryBook, queryChapter);
+        if (navSeq !== navSeqRef.current) return;
         setVerses(chapterVerses);
         setSelectedChapter(queryChapter);
         setViewMode('verses');
         document.querySelector('.app-content')?.scrollTo(0, 0);
       } catch {
-        setError('Unable to load chapter. The backend may not be running.');
+        if (navSeq === navSeqRef.current) setError('Unable to load chapter. The backend may not be running.');
       } finally {
-        setLoading(false);
+        if (navSeq === navSeqRef.current) setLoading(false);
       }
       return;
     }
@@ -250,14 +267,15 @@ function App() {
       setLoading(true);
       try {
         const chapterVerses = await getChapter(book.title, 1);
+        if (navSeq !== navSeqRef.current) return;
         setVerses(chapterVerses);
         setSelectedChapter(1);
         setViewMode('verses');
         document.querySelector('.app-content')?.scrollTo(0, 0);
       } catch {
-        setError('Unable to load chapter. The backend may not be running.');
+        if (navSeq === navSeqRef.current) setError('Unable to load chapter. The backend may not be running.');
       } finally {
-        setLoading(false);
+        if (navSeq === navSeqRef.current) setLoading(false);
       }
     }
   }, []);
@@ -265,21 +283,51 @@ function App() {
   const handleChapterSelect = useCallback(async (chapter: number) => {
     if (!selectedBook) return;
 
+    const navSeq = ++navSeqRef.current;
     setSelectedChapter(chapter);
     setLoading(true);
     setError(null);
 
     try {
       const chapterVerses = await getChapter(selectedBook.title, chapter);
+      if (navSeq !== navSeqRef.current) return;
       setVerses(chapterVerses);
       setViewMode('verses');
       document.querySelector('.app-content')?.scrollTo(0, 0);
     } catch {
-      setError('Unable to load chapter. The backend may not be running.');
+      if (navSeq === navSeqRef.current) setError('Unable to load chapter. The backend may not be running.');
     } finally {
-      setLoading(false);
+      if (navSeq === navSeqRef.current) setLoading(false);
     }
   }, [selectedBook]);
+
+  // Navigate to a specific chapter, optionally scrolling to + flashing a verse.
+  // Used by My Study, search results, and go-to-reference.
+  const handleStudyNavigate = useCallback(async (bookTitle: string, chapter: number, verse?: number | null) => {
+    const navSeq = ++navSeqRef.current;
+    setViewMode('books'); // reset first
+    setLoading(true);
+    setError(null);
+    try {
+      const chapterVerses = await getChapter(bookTitle, chapter);
+      if (navSeq !== navSeqRef.current) return;
+      setVerses(chapterVerses);
+      setSelectedChapter(chapter);
+      setSelectedBook({ id: 0, title: bookTitle, abbreviation: null, long_title: null, num_chapters: null, book_order: null, volume_title: null });
+      setScrollVerse(verse ?? null);
+      setViewMode('verses');
+    } catch {
+      if (navSeq === navSeqRef.current) setError('Unable to load chapter.');
+    } finally {
+      if (navSeq === navSeqRef.current) setLoading(false);
+    }
+  }, []);
+
+  // Try to resolve a typed reference ("Alma 32", "John 3:16") and jump to it.
+  // Returns true if it resolved (so the search bar can skip keyword search).
+  const handleNavigateReference = useCallback(async (book: string, chapter: number, verse?: number | null) => {
+    await handleStudyNavigate(book, chapter, verse);
+  }, [handleStudyNavigate]);
 
   const handleVerseSelect = useCallback((verse: VerseResult) => {
     // Open the FULL chapter scrolled to this verse (not an orphaned single verse).
@@ -289,30 +337,29 @@ function App() {
     }
     setVerses([verse]);
     setViewMode('search');
-    // handleStudyNavigate is stable (defined below with [] deps); referencing it
-    // in deps here would TDZ at render time.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [handleStudyNavigate]);
 
   const handleSearchResults = useCallback((results: VerseResult[]) => {
     setSearchResults(results);
-    if (results.length > 0) {
-      setVerses(results);
-      setViewMode('search');
-    }
+    // Always replace the displayed results, even when empty — otherwise a
+    // search with no matches keeps showing the previous search's verses.
+    setVerses(results);
+    setViewMode('search');
   }, []);
 
   const handleHymnSelect = useCallback(async (hymn: HymnSummary) => {
+    const navSeq = ++navSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const detail = await getHymn(hymn.id);
+      if (navSeq !== navSeqRef.current) return;
       setSelectedHymn(detail);
       setViewMode('hymns');
     } catch {
-      setError('Unable to load hymn. The backend may not be running.');
+      if (navSeq === navSeqRef.current) setError('Unable to load hymn. The backend may not be running.');
     } finally {
-      setLoading(false);
+      if (navSeq === navSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -325,20 +372,22 @@ function App() {
     if (!selectedBook) return;
     const idx = books.findIndex((b) => b.id === selectedBook.id);
     if (idx < 0 || idx >= books.length - 1) return;
+    const navSeq = ++navSeqRef.current;
     const nextBook = books[idx + 1];
     setSelectedBook(nextBook);
     setLoading(true);
     setError(null);
     try {
       const chapterVerses = await getChapter(nextBook.title, 1);
+      if (navSeq !== navSeqRef.current) return;
       setVerses(chapterVerses);
       setSelectedChapter(1);
       setViewMode('verses');
       document.querySelector('.app-content')?.scrollTo(0, 0);
     } catch {
-      setError('Unable to load chapter. The backend may not be running.');
+      if (navSeq === navSeqRef.current) setError('Unable to load chapter. The backend may not be running.');
     } finally {
-      setLoading(false);
+      if (navSeq === navSeqRef.current) setLoading(false);
     }
   }, [selectedBook, books]);
 
@@ -346,6 +395,7 @@ function App() {
     if (!selectedBook) return;
     const idx = books.findIndex((b) => b.id === selectedBook.id);
     if (idx <= 0) return;
+    const navSeq = ++navSeqRef.current;
     const prevBook = books[idx - 1];
     setSelectedBook(prevBook);
     const lastChapter = prevBook.num_chapters ?? 1;
@@ -353,14 +403,15 @@ function App() {
     setError(null);
     try {
       const chapterVerses = await getChapter(prevBook.title, lastChapter);
+      if (navSeq !== navSeqRef.current) return;
       setVerses(chapterVerses);
       setSelectedChapter(lastChapter);
       setViewMode('verses');
       document.querySelector('.app-content')?.scrollTo(0, 0);
     } catch {
-      setError('Unable to load chapter. The backend may not be running.');
+      if (navSeq === navSeqRef.current) setError('Unable to load chapter. The backend may not be running.');
     } finally {
-      setLoading(false);
+      if (navSeq === navSeqRef.current) setLoading(false);
     }
   }, [selectedBook, books]);
 
@@ -381,29 +432,7 @@ function App() {
 
   // Navigate to a specific chapter, optionally scrolling to + flashing a verse.
   // Used by My Study, search results, and go-to-reference.
-  const handleStudyNavigate = useCallback(async (bookTitle: string, chapter: number, verse?: number | null) => {
-    setViewMode('books'); // reset first
-    setLoading(true);
-    setError(null);
-    try {
-      const chapterVerses = await getChapter(bookTitle, chapter);
-      setVerses(chapterVerses);
-      setSelectedChapter(chapter);
-      setSelectedBook({ id: 0, title: bookTitle, abbreviation: null, long_title: null, num_chapters: null, book_order: null, volume_title: null });
-      setScrollVerse(verse ?? null);
-      setViewMode('verses');
-    } catch {
-      setError('Unable to load chapter.');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  // Try to resolve a typed reference ("Alma 32", "John 3:16") and jump to it.
-  // Returns true if it resolved (so the search bar can skip keyword search).
-  const handleNavigateReference = useCallback(async (book: string, chapter: number, verse?: number | null) => {
-    await handleStudyNavigate(book, chapter, verse);
-  }, [handleStudyNavigate]);
+  // (Defined above, next to handleVerseSelect, so both share one memoized copy.)
 
   /* -- Hymn list as BookInfo for sidebar -- */
 

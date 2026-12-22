@@ -16,7 +16,7 @@ import { ReadAloudControls } from './ReadAloudControls';
 import { VerseToolbar } from './VerseToolbar';
 import { NoteEditor } from './NoteEditor';
 import { GoldDivider } from './Icons';
-import { showToast } from './Toast';
+import { showToast } from './toastService';
 
 interface SelectionRange {
   start: number;
@@ -115,14 +115,12 @@ export function VerseDisplay({
   const [toolbarPosition, setToolbarPosition] = useState<ToolbarPosition | null>(null);
   const [editingNoteVerseId, setEditingNoteVerseId] = useState<number | null>(null);
   const [readingVerseId, setReadingVerseId] = useState<number | null>(null);
-  const readingVerseRef = useRef<number | null>(null);
 
   // Listen for tts-verse-playing events to highlight + scroll to the current verse
   useEffect(() => {
     const unlisten = listen<{ verseId: number | null }>('tts-verse-playing', (event) => {
       const { verseId } = event.payload;
       setReadingVerseId(verseId);
-      readingVerseRef.current = verseId;
       if (verseId != null) {
         const el = document.querySelector(`[data-verse-id="${verseId}"]`);
         if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -131,18 +129,26 @@ export function VerseDisplay({
     return () => { unlisten.then(fn => fn()); };
   }, []);
 
-  // Clear highlight on chapter change
-  useEffect(() => {
-    setReadingVerseId(null);
-    readingVerseRef.current = null;
-  }, [bookTitle, chapterNumber]);
-
   // Translation state
   const [translations, setTranslations] = useState<Map<number, string>>(new Map());
   const [translating, setTranslating] = useState(false);
   const [activeLanguage, setActiveLanguage] = useState<string | null>(null);
 
   const LANGUAGES = ['Spanish', 'French', 'Portuguese', 'German', 'Italian', 'Chinese', 'Korean', 'Japanese', 'Russian', 'Arabic'];
+
+  // Reset per-chapter state during render (React's "adjusting state when props
+  // change" pattern) so no effect has to synchronously reset stale chapter data.
+  const chapterKey = `${bookTitle}\n${chapterNumber ?? ''}`;
+  const chapterKeyRef = useRef(chapterKey);
+  const [prevChapterKey, setPrevChapterKey] = useState(chapterKey);
+  if (prevChapterKey !== chapterKey) {
+    setPrevChapterKey(chapterKey);
+    setReadingVerseId(null);
+    setTranslations(new Map());
+    setActiveLanguage(null);
+    setHighlights(new Map());
+    setNotes(new Map());
+  }
 
   const handleTranslate = useCallback(async (language: string) => {
     if (!bookTitle || chapterNumber == null) return;
@@ -154,14 +160,18 @@ export function VerseDisplay({
     }
     setTranslating(true);
     setActiveLanguage(language);
+    const startKey = chapterKeyRef.current;
     try {
       const result = await translateChapter(bookTitle, chapterNumber, language);
+      // Chapter changed while translating — drop the now-stale result.
+      if (chapterKeyRef.current !== startKey) return;
       const map = new Map<number, string>();
       for (const t of result.translations) {
         if (t.translated_text) map.set(t.verse_id, t.translated_text);
       }
       setTranslations(map);
     } catch (err) {
+      if (chapterKeyRef.current !== startKey) return;
       setTranslations(new Map());
       setActiveLanguage(null);
       const msg = err instanceof Error ? err.message : String(err);
@@ -173,27 +183,15 @@ export function VerseDisplay({
         'error',
       );
     } finally {
-      setTranslating(false);
+      if (chapterKeyRef.current === startKey) setTranslating(false);
     }
   }, [bookTitle, chapterNumber, activeLanguage]);
 
-  // Clear translations when chapter changes
-  useEffect(() => {
-    setTranslations(new Map());
-    setActiveLanguage(null);
-  }, [bookTitle, chapterNumber]);
-
   // Load highlights and notes when chapter changes
   useEffect(() => {
+    chapterKeyRef.current = chapterKey;
     if (!bookTitle || chapterNumber == null) return;
     let cancelled = false;
-
-    // Clear prior chapter's data immediately so a slow fetch can't let stale
-    // highlights/notes bleed onto the new chapter, and a fast (cached) new
-    // fetch can't be overwritten by a late old one.
-    setHighlights(new Map());
-    setNotes(new Map());
-
     (async () => {
       try {
         const [hl, nt] = await Promise.all([
@@ -216,21 +214,25 @@ export function VerseDisplay({
     })();
 
     return () => { cancelled = true; };
-  }, [bookTitle, chapterNumber]);
+  }, [bookTitle, chapterNumber, chapterKey]);
 
   // Scroll to + briefly flash a target verse after navigation (search / go-to-ref).
   useEffect(() => {
     if (scrollToVerse == null || verses.length === 0) return;
+    let flashTimer: ReturnType<typeof setTimeout> | null = null;
     const t = setTimeout(() => {
       const el = document.querySelector<HTMLElement>(`[data-verse-number="${scrollToVerse}"]`);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         el.classList.add('verse-flash');
-        setTimeout(() => el.classList.remove('verse-flash'), 1800);
+        flashTimer = setTimeout(() => el.classList.remove('verse-flash'), 1800);
       }
       onScrolledToVerse?.();
     }, 80);
-    return () => clearTimeout(t);
+    return () => {
+      clearTimeout(t);
+      if (flashTimer) clearTimeout(flashTimer);
+    };
   }, [scrollToVerse, verses, onScrolledToVerse]);
 
   // Text selection handler for sub-verse highlighting
@@ -248,11 +250,38 @@ export function VerseDisplay({
     const selectedText = selection.toString().trim();
     if (!selectedText) return;
 
-    // Calculate offsets within the verse text
-    const start = verseText.indexOf(selectedText);
-    const end = start + selectedText.length;
+    // Offset of the selection start within the verse text, computed by walking
+    // the verse's text nodes. `indexOf` would mis-target text that appears
+    // more than once in the verse.
+    const leadingWs = selection.toString().length - selection.toString().trimStart().length;
+    let start = -1;
+    if (range.startContainer.nodeType === Node.TEXT_NODE) {
+      const walker = document.createTreeWalker(verseEl, NodeFilter.SHOW_TEXT, {
+        // Skip the verse-number <sup> — its text isn't part of the verse body.
+        acceptNode: (n) =>
+          n.parentElement?.closest('.verse-number')
+            ? NodeFilter.FILTER_REJECT
+            : NodeFilter.FILTER_ACCEPT,
+      });
+      let offset = 0;
+      let node = walker.nextNode();
+      while (node) {
+        if (node === range.startContainer) {
+          start = offset + range.startOffset;
+          break;
+        }
+        offset += node.textContent?.length ?? 0;
+        node = walker.nextNode();
+      }
+    }
+    if (start < 0) {
+      // Fallback for selections starting on an element boundary
+      start = verseText.indexOf(selectedText);
+    }
 
     if (start >= 0) {
+      start += leadingWs; // trim() stripped leading whitespace from the selection
+      const end = start + selectedText.length;
       setSelectedVerseId(verseId);
       setSelectionRange({ start, end, text: selectedText });
       // Position toolbar near selection

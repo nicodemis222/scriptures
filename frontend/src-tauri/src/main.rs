@@ -151,22 +151,25 @@ fn main() {
                     // Signal cancellation to playback thread
                     tts.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                     tts.paused.store(false, std::sync::atomic::Ordering::Relaxed);
-                    // Kill current afplay
+                    // Kill current afplay (and reap it)
                     if let Ok(mut proc) = tts.process.lock() {
                         if let Some(ref mut child) = *proc {
                             let _ = child.kill();
+                            let _ = child.wait();
                         }
                         *proc = None;
                     }
                     if let Ok(mut pf) = tts.prefetch.lock() {
                         if let Some(ref mut child) = *pf {
                             let _ = child.kill();
+                            let _ = child.wait();
                         }
                         *pf = None;
                     }
                     if let Ok(mut srv) = tts.piper_server.lock() {
                         if let Some(ref mut child) = *srv {
                             let _ = child.kill();
+                            let _ = child.wait();
                         }
                         *srv = None;
                     }

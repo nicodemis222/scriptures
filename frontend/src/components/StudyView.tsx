@@ -25,24 +25,24 @@ export function StudyView({ onClose, onNavigate }: StudyViewProps) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    loadData();
+    let cancelled = false;
+    (async () => {
+      try {
+        const [h, n] = await Promise.all([
+          getAllHighlights(500, 0),
+          getAllNotes(500, 0),
+        ]);
+        if (cancelled) return;
+        setHighlights(h);
+        setNotes(n);
+      } catch (err) {
+        if (!cancelled) console.error('Failed to load study data:', err);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
   }, []);
-
-  async function loadData() {
-    setLoading(true);
-    try {
-      const [h, n] = await Promise.all([
-        getAllHighlights(500, 0),
-        getAllNotes(500, 0),
-      ]);
-      setHighlights(h);
-      setNotes(n);
-    } catch (err) {
-      console.error('Failed to load study data:', err);
-    } finally {
-      setLoading(false);
-    }
-  }
 
   function getColorHex(color: string): string {
     return COLOR_MAP[color] || COLOR_MAP.gold;

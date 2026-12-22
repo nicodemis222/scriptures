@@ -10,12 +10,20 @@ interface RelatedContentProps {
 
 export function RelatedContent({ bookTitle, chapterNumber }: RelatedContentProps) {
   const [talks, setTalks] = useState<Talk[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [expanded, setExpanded] = useState(true);
+
+  // Show the loading state as soon as the chapter changes, rather than
+  // synchronously resetting it inside the fetch effect.
+  const chapterKey = `${bookTitle}\n${chapterNumber}`;
+  const [prevChapterKey, setPrevChapterKey] = useState(chapterKey);
+  if (prevChapterKey !== chapterKey) {
+    setPrevChapterKey(chapterKey);
+    setLoading(true);
+  }
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     getRelatedTalks(bookTitle, chapterNumber)
       .then((result) => {
         if (!cancelled) setTalks(result);

@@ -295,9 +295,11 @@ export function AIAssistant({ bookTitle, chapterNumber, onClose }: AIAssistantPr
         MODEL,
       );
 
+      if (!mountedRef.current) return;
       const content = response.response || '(No response from the AI engine. Please try again.)';
       setMessages((prev) => [...prev, { role: 'assistant', content }]);
     } catch (err) {
+      if (!mountedRef.current) return;
       const errorMsg = err instanceof Error ? err.message : String(err);
       let userFriendly = errorMsg;
       if (errorMsg.toLowerCase().includes('ollama') || errorMsg.toLowerCase().includes('connect')) {
@@ -305,7 +307,7 @@ export function AIAssistant({ bookTitle, chapterNumber, onClose }: AIAssistantPr
       }
       setMessages((prev) => [...prev, { role: 'assistant', content: `Error: ${userFriendly}` }]);
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   };
 

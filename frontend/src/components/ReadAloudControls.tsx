@@ -21,10 +21,14 @@ export function ReadAloudControls({ verses, bookTitle, chapterNumber }: ReadAlou
   const [selectedVoice, setSelectedVoice] = useState('en_US-lessac-high');
   const [showPlayer, setShowPlayer] = useState(false);
   const [preparing, setPreparing] = useState(false);
-  const [prefetched, setPrefetched] = useState(false);
+  const chapterKey = `${bookTitle}\n${chapterNumber}`;
+  const prefetchKey = `${chapterKey}\n${selectedVoice}\n${verses.map(v => v.id).join(',')}`;
+  const [readyPrefetchKey, setReadyPrefetchKey] = useState('');
+  const prefetched = verses.length > 0 && readyPrefetchKey === prefetchKey;
   const [verseIndex, setVerseIndex] = useState(0);
   const [totalVerses, setTotalVerses] = useState(0);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const mountedRef = useRef(true);
 
   // Track current verse index from playback events
   useEffect(() => {
@@ -70,8 +74,7 @@ export function ReadAloudControls({ verses, bookTitle, chapterNumber }: ReadAlou
   // Prefetch audio when chapter changes
   useEffect(() => {
     if (verses.length === 0) return;
-    setPrefetched(false);
-
+    let cancelled = false;
     const fullText = verses.map(v => v.text).join('. ');
     void prefetchAudio(fullText, selectedVoice);
 
@@ -79,26 +82,23 @@ export function ReadAloudControls({ verses, bookTitle, chapterNumber }: ReadAlou
     const checkInterval = setInterval(async () => {
       try {
         const ready = await isPrefetchReady();
-        if (ready) {
-          setPrefetched(true);
+        if (ready && !cancelled) {
+          setReadyPrefetchKey(prefetchKey);
           clearInterval(checkInterval);
         }
       } catch { /* ignore */ }
     }, 500);
 
-    return () => clearInterval(checkInterval);
-  }, [bookTitle, chapterNumber, verses, selectedVoice]);
+    return () => {
+      cancelled = true;
+      clearInterval(checkInterval);
+    };
+  }, [chapterKey, prefetchKey, selectedVoice, verses]);
 
   const handleVoiceChange = useCallback((voice: string) => {
     setSelectedVoice(voice);
     void setSetting('ttsVoice', voice);
-    // Re-prefetch with new voice
-    if (verses.length > 0) {
-      setPrefetched(false);
-      const fullText = verses.map(v => v.text).join('. ');
-      void prefetchAudio(fullText, voice);
-    }
-  }, [verses]);
+  }, []);
 
   const clearPoll = useCallback(() => {
     if (pollRef.current) {
@@ -112,6 +112,7 @@ export function ReadAloudControls({ verses, bookTitle, chapterNumber }: ReadAlou
     pollRef.current = setInterval(async () => {
       try {
         const status = await isReading();
+        if (!mountedRef.current) return;
         if (!status.playing && !status.paused) {
           setPlaying(false);
           setPaused(false);
@@ -122,6 +123,7 @@ export function ReadAloudControls({ verses, bookTitle, chapterNumber }: ReadAlou
           setPaused(status.paused);
         }
       } catch {
+        if (!mountedRef.current) return;
         setPlaying(false);
         setPaused(false);
         clearPoll();
@@ -137,15 +139,21 @@ export function ReadAloudControls({ verses, bookTitle, chapterNumber }: ReadAlou
 
     try {
       const rateSetting = await getSetting('ttsRate');
+      if (!mountedRef.current) return;
       const rate = rateSetting ? parseInt(rateSetting, 10) : 175;
       const verseInputs = verses.map(v => ({ id: v.id, text: v.text }));
 
       await readAloudVerses(verseInputs, rate, selectedVoice);
+      if (!mountedRef.current) {
+        await stopReading().catch(() => {});
+        return;
+      }
       setPlaying(true);
       setPaused(false);
       setPreparing(false);
       startPoll();
     } catch (err) {
+      if (!mountedRef.current) return;
       console.error('ReadAloud failed:', err);
       setPreparing(false);
       setPlaying(false);
@@ -188,8 +196,19 @@ export function ReadAloudControls({ verses, bookTitle, chapterNumber }: ReadAlou
     setPreparing(false);
   }, [clearPoll]);
 
+  const [previousChapterKey, setPreviousChapterKey] = useState(chapterKey);
+  if (previousChapterKey !== chapterKey) {
+    setPreviousChapterKey(chapterKey);
+    setPlaying(false);
+    setPaused(false);
+    setShowPlayer(false);
+    setPreparing(false);
+  }
+
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       clearPoll();
       stopReading().catch(() => {});
     };
@@ -199,11 +218,7 @@ export function ReadAloudControls({ verses, bookTitle, chapterNumber }: ReadAlou
   useEffect(() => {
     clearPoll();
     void stopReading().catch(() => {});
-    setPlaying(false);
-    setPaused(false);
-    setShowPlayer(false);
-    setPreparing(false);
-  }, [bookTitle, chapterNumber, clearPoll]);
+  }, [chapterKey, clearPoll]);
 
   return (
     <>

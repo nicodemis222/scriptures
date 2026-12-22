@@ -1,0 +1,39 @@
+#!/bin/bash
+
+set -eu
+
+stop_processes() {
+  local pattern="$1"
+  local pids
+  local pid
+
+  pids="$(/usr/bin/pgrep -f "$pattern" || true)"
+  if [[ -n "$pids" ]]; then
+    while IFS= read -r pid; do
+      [[ -z "$pid" ]] || /bin/kill -TERM "$pid" 2>/dev/null || true
+    done <<< "$pids"
+  fi
+
+  for _ in {1..50}; do
+    if ! /usr/bin/pgrep -f "$pattern" >/dev/null 2>&1; then
+      return 0
+    fi
+    /bin/sleep 0.1
+  done
+
+  pids="$(/usr/bin/pgrep -f "$pattern" || true)"
+  if [[ -n "$pids" ]]; then
+    while IFS= read -r pid; do
+      [[ -z "$pid" ]] || /bin/kill -KILL "$pid" 2>/dev/null || true
+    done <<< "$pids"
+  fi
+}
+
+stop_processes '/Scriptures[.]app/Contents/MacOS/scriptures([[:space:]]|$)'
+stop_processes '/Scriptures[.]app/Contents/Resources/server[.]py([[:space:]]|$)'
+
+if [[ -e /Applications/Scriptures.app || -L /Applications/Scriptures.app ]]; then
+  /bin/rm -rf /Applications/Scriptures.app
+fi
+
+exit 0

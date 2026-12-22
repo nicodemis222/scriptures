@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter as _, State};
 
@@ -175,6 +175,12 @@ pub struct TtsState {
     pub prefetch: Mutex<Option<Child>>,
     /// Piper server child. Arc-wrapped so the spawn-on-launch thread can write to it.
     pub piper_server: Arc<Mutex<Option<Child>>>,
+    /// Monotonic playback generation, bumped on every read_aloud*/stop_reading.
+    /// A playback thread compares its generation against the current value so a
+    /// stale thread from a superseded request exits instead of overlapping the
+    /// new playback (the old thread may still be mid-synthesis when `cancelled`
+    /// is cleared by the new request).
+    pub generation: Arc<AtomicU64>,
 }
 
 impl TtsState {
@@ -187,6 +193,7 @@ impl TtsState {
             skip_to: Arc::new(AtomicI64::new(-1)),
             prefetch: Mutex::new(None),
             piper_server: Arc::new(Mutex::new(None)),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -202,18 +209,21 @@ impl Drop for TtsState {
         if let Ok(mut guard) = self.process.lock() {
             if let Some(ref mut child) = *guard {
                 let _ = child.kill();
+                let _ = child.wait();
             }
             *guard = None;
         }
         if let Ok(mut guard) = self.prefetch.lock() {
             if let Some(ref mut child) = *guard {
                 let _ = child.kill();
+                let _ = child.wait();
             }
             *guard = None;
         }
         if let Ok(mut guard) = self.piper_server.lock() {
             if let Some(ref mut child) = *guard {
                 let _ = child.kill();
+                let _ = child.wait();
             }
             *guard = None;
         }
@@ -377,6 +387,30 @@ fn spawn_piper_server() -> Option<Child> {
         .ok()
 }
 
+/// Store a freshly spawned Piper server child without ever leaking a duplicate:
+/// if a concurrent spawn already stored a LIVE server, keep that one and kill
+/// (and reap) the child we just started. Also reaps any dead child it replaces.
+fn store_piper_server(slot: &Mutex<Option<Child>>, mut child: Child) {
+    match slot.lock() {
+        Ok(mut guard) => {
+            let existing_alive = guard
+                .as_mut()
+                .map(|c| matches!(c.try_wait(), Ok(None)))
+                .unwrap_or(false);
+            if existing_alive {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+            *guard = Some(child);
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Start the Piper TTS server on app launch — ONLY if the user has already set
 /// up enhanced voices (the venv exists and piper imports).
 ///
@@ -402,9 +436,7 @@ pub fn start_piper_on_launch(tts: tauri::State<TtsState>, _app_handle: tauri::Ap
     let server_handle: Arc<Mutex<Option<Child>>> = tts.piper_server.clone();
     std::thread::spawn(move || {
         if let Some(child) = spawn_piper_server() {
-            if let Ok(mut guard) = server_handle.lock() {
-                *guard = Some(child);
-            }
+            store_piper_server(&server_handle, child);
         }
     });
 }
@@ -471,9 +503,7 @@ pub fn setup_enhanced_voices(
         // Already set up — just (re)start the server.
         if !piper_server_available() {
             if let Some(child) = spawn_piper_server() {
-                if let Ok(mut guard) = tts.piper_server.lock() {
-                    *guard = Some(child);
-                }
+                store_piper_server(&tts.piper_server, child);
             }
         }
         return Ok(json!({"status": "already_ready"}));
@@ -493,9 +523,7 @@ pub fn setup_enhanced_voices(
             return;
         }
         if let Some(child) = spawn_piper_server() {
-            if let Ok(mut guard) = server_handle.lock() {
-                *guard = Some(child);
-            }
+            store_piper_server(&server_handle, child);
         }
     });
     Ok(json!({"status": "setting_up"}))
@@ -720,6 +748,7 @@ pub fn prefetch_audio(
         let mut pf = tts.prefetch.lock().map_err(|e| e.to_string())?;
         if let Some(ref mut child) = *pf {
             let _ = child.kill();
+            let _ = child.wait();
         }
         *pf = None;
     }
@@ -741,6 +770,9 @@ pub fn prefetch_audio(
 
     let _ = std::fs::create_dir_all(PREFETCH_DIR);
     let prefetch_path = format!("{}/chunk_0000.wav", PREFETCH_DIR);
+    // Remove any stale chunk so is_prefetch_ready can't report ready from a
+    // previous download while this one is still in flight.
+    let _ = std::fs::remove_file(&prefetch_path);
 
     let child = Command::new("curl")
         .args([
@@ -779,9 +811,7 @@ pub fn is_prefetch_ready() -> Result<bool, String> {
 /// Start Piper TTS server, waiting up to 10s for it to become available.
 fn auto_start_piper(tts: &State<TtsState>) -> bool {
     if let Some(child) = spawn_piper_server() {
-        if let Ok(mut server) = tts.piper_server.lock() {
-            *server = Some(child);
-        }
+        store_piper_server(&tts.piper_server, child);
         for _ in 0..20 {
             std::thread::sleep(std::time::Duration::from_millis(500));
             if piper_server_available() {
@@ -793,7 +823,9 @@ fn auto_start_piper(tts: &State<TtsState>) -> bool {
 }
 
 /// Play sentences using direct Command API calls (no shell script generation).
-/// Runs on a background thread. Uses AtomicBool flags for pause/cancel.
+/// Runs on a background thread. Uses AtomicBool flags for pause/cancel, and the
+/// generation counter to detect that a newer playback request superseded it.
+#[allow(clippy::too_many_arguments)]
 fn play_sentences(
     sentences: Vec<String>,
     voice: String,
@@ -802,7 +834,15 @@ fn play_sentences(
     paused: Arc<AtomicBool>,
     playing: Arc<AtomicBool>,
     process: Arc<Mutex<Option<Child>>>,
+    generation: Arc<AtomicU64>,
+    my_gen: u64,
 ) {
+    // Stale when explicitly cancelled OR when a newer read_aloud*/stop bumped
+    // the generation (the new request clears `cancelled`, which would otherwise
+    // resurrect this thread and double-play audio).
+    let is_stale = || {
+        cancelled.load(Ordering::Relaxed) || generation.load(Ordering::Relaxed) != my_gen
+    };
     // In `say` mode the rate is baked into synthesis, so afplay plays at 1.0.
     // In Piper mode afplay applies the rate multiplier.
     let rate_mult = if TTS_USE_SAY.load(Ordering::Relaxed) {
@@ -813,18 +853,18 @@ fn play_sentences(
     let _ = std::fs::create_dir_all(PREFETCH_DIR);
 
     for (i, sentence) in sentences.iter().enumerate() {
-        if cancelled.load(Ordering::Relaxed) {
+        if is_stale() {
             break;
         }
 
         // Wait while paused
         while paused.load(Ordering::Relaxed) {
-            if cancelled.load(Ordering::Relaxed) {
+            if is_stale() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        if cancelled.load(Ordering::Relaxed) {
+        if is_stale() {
             break;
         }
 
@@ -834,7 +874,7 @@ fn play_sentences(
             None => continue,
         };
 
-        if cancelled.load(Ordering::Relaxed) {
+        if is_stale() {
             break;
         }
 
@@ -856,10 +896,11 @@ fn play_sentences(
 
             // Wait for afplay to finish, checking cancel flag
             loop {
-                if cancelled.load(Ordering::Relaxed) {
+                if is_stale() {
                     if let Ok(mut proc) = process.lock() {
                         if let Some(ref mut c) = *proc {
                             let _ = c.kill();
+                            let _ = c.wait();
                         }
                         *proc = None;
                     }
@@ -888,9 +929,13 @@ fn play_sentences(
         }
     }
 
-    playing.store(false, Ordering::Relaxed);
-    // Cleanup
-    let _ = std::fs::remove_dir_all(PREFETCH_DIR);
+    // Only the current generation clears state and cleans up: a superseded
+    // thread must not reset `playing` or delete chunks that belong to the
+    // newer playback.
+    if generation.load(Ordering::Relaxed) == my_gen {
+        playing.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(PREFETCH_DIR);
+    }
 }
 
 #[tauri::command]
@@ -902,10 +947,12 @@ pub fn read_aloud(
 ) -> Result<(), String> {
     // Kill existing playback
     tts.cancelled.store(true, Ordering::Relaxed);
+    let gen = tts.generation.fetch_add(1, Ordering::SeqCst) + 1;
     {
         let mut proc = tts.process.lock().map_err(|e| e.to_string())?;
         if let Some(ref mut child) = *proc {
             let _ = child.kill();
+            let _ = child.wait();
         }
         *proc = None;
     }
@@ -938,9 +985,10 @@ pub fn read_aloud(
     let paused = tts.paused.clone();
     let playing = tts.playing.clone();
     let process = tts.process.clone();
+    let generation = tts.generation.clone();
 
     std::thread::spawn(move || {
-        play_sentences(sentences, voice_id, rate_val, cancelled, paused, playing, process);
+        play_sentences(sentences, voice_id, rate_val, cancelled, paused, playing, process, generation, gen);
     });
 
     Ok(())
@@ -956,10 +1004,12 @@ pub fn read_aloud_verses(
 ) -> Result<(), String> {
     // Kill existing playback
     tts.cancelled.store(true, Ordering::Relaxed);
+    let gen = tts.generation.fetch_add(1, Ordering::SeqCst) + 1;
     {
         let mut proc = tts.process.lock().map_err(|e| e.to_string())?;
         if let Some(ref mut child) = *proc {
             let _ = child.kill();
+            let _ = child.wait();
         }
         *proc = None;
     }
@@ -990,9 +1040,10 @@ pub fn read_aloud_verses(
     let playing = tts.playing.clone();
     let process = tts.process.clone();
     let skip_to = tts.skip_to.clone();
+    let generation = tts.generation.clone();
 
     std::thread::spawn(move || {
-        play_verses(verses, voice_id, rate_val, cancelled, paused, playing, process, skip_to, app_handle);
+        play_verses(verses, voice_id, rate_val, cancelled, paused, playing, process, skip_to, app_handle, generation, gen);
     });
 
     Ok(())
@@ -1011,7 +1062,14 @@ fn play_verses(
     process: Arc<Mutex<Option<Child>>>,
     skip_to: Arc<AtomicI64>,
     emitter: tauri::AppHandle,
+    generation: Arc<AtomicU64>,
+    my_gen: u64,
 ) {
+    // Stale when explicitly cancelled OR superseded by a newer playback request
+    // (which clears `cancelled` — without this check we would double-play).
+    let is_stale = || {
+        cancelled.load(Ordering::Relaxed) || generation.load(Ordering::Relaxed) != my_gen
+    };
     let rate_mult = if TTS_USE_SAY.load(Ordering::Relaxed) {
         "1.00".to_string()
     } else {
@@ -1022,7 +1080,7 @@ fn play_verses(
     let mut i = 0usize;
 
     while i < total {
-        if cancelled.load(Ordering::Relaxed) {
+        if is_stale() {
             break;
         }
 
@@ -1035,6 +1093,7 @@ fn play_verses(
             if let Ok(mut proc) = process.lock() {
                 if let Some(ref mut c) = *proc {
                     let _ = c.kill();
+                    let _ = c.wait();
                 }
                 *proc = None;
             }
@@ -1042,7 +1101,7 @@ fn play_verses(
 
         // Wait while paused
         while paused.load(Ordering::Relaxed) {
-            if cancelled.load(Ordering::Relaxed) {
+            if is_stale() {
                 break;
             }
             // Also check skip while paused
@@ -1054,7 +1113,7 @@ fn play_verses(
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        if cancelled.load(Ordering::Relaxed) {
+        if is_stale() {
             break;
         }
 
@@ -1073,7 +1132,7 @@ fn play_verses(
             None => { i += 1; continue; },
         };
 
-        if cancelled.load(Ordering::Relaxed) {
+        if is_stale() {
             break;
         }
 
@@ -1094,10 +1153,11 @@ fn play_verses(
             }
 
             loop {
-                if cancelled.load(Ordering::Relaxed) {
+                if is_stale() {
                     if let Ok(mut proc) = process.lock() {
                         if let Some(ref mut c) = *proc {
                             let _ = c.kill();
+                            let _ = c.wait();
                         }
                         *proc = None;
                     }
@@ -1110,6 +1170,7 @@ fn play_verses(
                     if let Ok(mut proc) = process.lock() {
                         if let Some(ref mut c) = *proc {
                             let _ = c.kill();
+                            let _ = c.wait();
                         }
                         *proc = None;
                     }
@@ -1121,6 +1182,7 @@ fn play_verses(
                     if let Ok(mut proc) = process.lock() {
                         if let Some(ref mut c) = *proc {
                             let _ = c.kill();
+                            let _ = c.wait();
                         }
                         *proc = None;
                     }
@@ -1148,10 +1210,13 @@ fn play_verses(
         }
     }
 
-    // Clear highlight
-    let _ = emitter.emit("tts-verse-playing", json!({"verseId": null}));
-    playing.store(false, Ordering::Relaxed);
-    let _ = std::fs::remove_dir_all(PREFETCH_DIR);
+    // Only the current generation clears highlight/state and cleans up — a
+    // superseded thread must not clobber the newer playback's state or files.
+    if generation.load(Ordering::Relaxed) == my_gen {
+        let _ = emitter.emit("tts-verse-playing", json!({"verseId": null}));
+        playing.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(PREFETCH_DIR);
+    }
 }
 
 #[tauri::command]
@@ -1162,6 +1227,7 @@ pub fn pause_reading(tts: State<TtsState>) -> Result<(), String> {
     let mut proc = tts.process.lock().map_err(|e| e.to_string())?;
     if let Some(ref mut child) = *proc {
         let _ = child.kill();
+        let _ = child.wait();
     }
     *proc = None;
     Ok(())
@@ -1180,6 +1246,7 @@ pub fn skip_verse(index: i64, tts: State<TtsState>) -> Result<(), String> {
     let mut proc = tts.process.lock().map_err(|e| e.to_string())?;
     if let Some(ref mut child) = *proc {
         let _ = child.kill();
+        let _ = child.wait();
     }
     *proc = None;
     Ok(())
@@ -1188,12 +1255,16 @@ pub fn skip_verse(index: i64, tts: State<TtsState>) -> Result<(), String> {
 #[tauri::command]
 pub fn stop_reading(tts: State<TtsState>) -> Result<(), String> {
     tts.cancelled.store(true, Ordering::Relaxed);
+    // Bump the generation so a playback thread that is mid-synthesis exits
+    // without spawning new audio after we cleared `cancelled` elsewhere.
+    tts.generation.fetch_add(1, Ordering::SeqCst);
     tts.paused.store(false, Ordering::Relaxed);
     tts.playing.store(false, Ordering::Relaxed);
 
     let mut proc = tts.process.lock().map_err(|e| e.to_string())?;
     if let Some(ref mut child) = *proc {
         let _ = child.kill();
+        let _ = child.wait();
     }
     *proc = None;
 

@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, type ReactNode } from 'react';
+import { useState, useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { getAllHighlights, getAllNotes, aiQuery, getSetting, setSetting } from '../hooks/useScriptures';
 import { BookOpen, BrainIcon, XIcon } from './Icons';
 import type { HighlightWithVerse, NoteWithVerse } from '../types/scriptures';
@@ -89,13 +89,19 @@ export function MyJourney({ onClose, onNavigate }: MyJourneyProps) {
   const [loading, setLoading] = useState(false);
   const [journey, setJourney] = useState<JourneyData | null>(null);
   const [empty, setEmpty] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   // Load saved journey on mount
   useEffect(() => {
     void (async () => {
       try {
         const saved = await getSetting('journeyData');
-        if (saved) {
+        if (saved && mountedRef.current) {
           const data: JourneyData = JSON.parse(saved);
           setJourney(data);
         }
@@ -116,6 +122,8 @@ export function MyJourney({ onClose, onNavigate }: MyJourneyProps) {
         getAllHighlights(500),
         getAllNotes(500),
       ]);
+
+      if (!mountedRef.current) return;
 
       if (highlights.length === 0 && notes.length === 0) {
         setEmpty(true);
@@ -189,6 +197,8 @@ Be encouraging, specific, and reverent.`;
         .map(([book]) => book)[0];
       const result = await aiQuery(prompt, topBookName);
 
+      if (!mountedRef.current) return;
+
       const data: JourneyData = {
         response: result.response,
         highlightCount: highlights.length,
@@ -202,6 +212,7 @@ Be encouraging, specific, and reverent.`;
       setJourney(data);
       await saveJourney(data);
     } catch (err) {
+      if (!mountedRef.current) return;
       console.error('Journey generation failed:', err);
       setJourney({
         response: 'Unable to generate your study journey. Please make sure the AI service is running and try again.',
@@ -213,7 +224,7 @@ Be encouraging, specific, and reverent.`;
         generatedAt: new Date().toLocaleDateString(),
       });
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, [saveJourney]);
 
